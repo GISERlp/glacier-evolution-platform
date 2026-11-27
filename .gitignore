@@ -1,0 +1,29 @@
+# Dependencies & Build Output
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Environment & Editor Files
+.env
+.env.*
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# OS & Python Cache
+.DS_Store
+Thumbs.db
+__pycache__/
+*.py[cod]
+*.log
+
+# Raw Archives (keep source zips outside Git)
+*.zip
+*.tar.gz
+*.7z

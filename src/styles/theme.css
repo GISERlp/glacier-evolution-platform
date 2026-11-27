@@ -1,0 +1,172 @@
+:root {
+  /* Frosted-glass light alpine palette */
+  --glass-bg: rgba(247, 250, 254, 0.9);
+  --glass-bg-strong: rgba(249, 252, 255, 0.95);
+  --glass-bg-soft: rgba(238, 245, 253, 0.86);
+  --glass-border: rgba(185, 208, 232, 0.78);
+  --glass-border-strong: rgba(147, 182, 217, 0.88);
+  --glass-shadow:
+    0 10px 28px rgba(16, 50, 88, 0.17),
+    0 2px 6px rgba(16, 50, 88, 0.08);
+  --glass-blur: blur(12px);
+
+  /* Brand & scientific glacier blues */
+  --navy-900: #103258;
+  --navy-800: #15406f;
+  --navy-700: #1b4f82;
+  --navy-600: #25639e;
+  --ice-blue: #2d7fd3;
+  --ice-cyan: #38bdf8;
+  --ice-pale: #e8f3fe;
+  --ice-tint: #f2f8ff;
+
+  /* Highlights & semantic colors */
+  --accent-gold: #f6d54a;
+  --accent-gold-strong: #facc15;
+  --boundary-gray: #94a3b8;
+  --positive-green: #158052;
+  --warning-amber: #d97706;
+  --danger-red: #c2413a;
+
+  /* Typography & neutrals */
+  --text-primary: #102a46;
+  --text-secondary: #3a5572;
+  --text-muted: #657f9a;
+  --divider: rgba(173, 198, 224, 0.55);
+  --surface-hover: rgba(45, 127, 211, 0.09);
+  --surface-selected: rgba(45, 127, 211, 0.16);
+
+  /* Radii & layout geometry (sharp 0px rectangular academic frames) */
+  --radius-panel: 0px;
+  --radius-card: 0px;
+  --radius-sm: 0px;
+  --header-height: 82px;
+  --left-panel-width: 272px;
+  --right-panel-width: 356px;
+  --panel-gap: 12px;
+
+  /* Coordinated dual-sidebar slide animation tokens */
+  --panel-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --panel-duration: 0.36s;
+
+  /* Global typography: Times New Roman for English/numbers/symbols, SimHei (黑体) for Chinese */
+  --font-base: "Times New Roman", "SimHei", "黑体", "Heiti SC", sans-serif;
+  --font-sans: "Times New Roman", "SimHei", "黑体", "Heiti SC", sans-serif;
+  --font-serif: "Times New Roman", "SimHei", "黑体", "Heiti SC", serif;
+  --font-mono: "Times New Roman", "SimHei", "黑体", "Heiti SC", sans-serif;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: var(--font-base);
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  background: #dce7f2;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button,
+input,
+select,
+textarea,
+table,
+th,
+td {
+  font-family: var(--font-base);
+}
+
+.glass-panel {
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom sleek scrollbars for panels */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(114, 148, 184, 0.42);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(45, 127, 211, 0.58);
+}
+
+/* Range slider styling matching frosted alpine style */
+input[type='range'].alpine-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #b8d3ee, #d6e6f5);
+  outline: none;
+  cursor: pointer;
+}
+
+input[type='range'].alpine-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2.5px solid var(--ice-blue);
+  box-shadow: 0 1px 4px rgba(16, 50, 88, 0.25);
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
+}
+
+input[type='range'].alpine-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.08);
+  box-shadow: 0 2px 6px rgba(45, 127, 211, 0.35);
+}
+
+/* OpenLayers subtle attribution placement */
+.ol-attribution {
+  bottom: 4px !important;
+  right: 6px !important;
+  background: rgba(247, 250, 254, 0.72) !important;
+  border-radius: 0 !important;
+  padding: 1px 6px !important;
+  font-family: var(--font-base) !important;
+  font-size: 10px !important;
+  color: var(--text-muted) !important;
+  max-width: 240px;
+}
+
+.ol-attribution ul {
+  color: var(--text-muted) !important;
+  text-shadow: none !important;
+}
+
+.ol-attribution a {
+  color: var(--navy-700) !important;
+}
