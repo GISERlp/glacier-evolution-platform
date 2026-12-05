@@ -852,8 +852,9 @@ const rasterSlots = [slotA, slotB]
 const initialBoundarySource = new VectorSource<Feature<Geometry>>()
 const selectedHighlightSource = new VectorSource<Feature<Geometry>>()
 const glacierLabelSource = new VectorSource<Feature<Point>>()
+const boundaryByRgiId = new Map<string, Feature<Geometry>[]>()
 
-// 2000 Initial Boundary: fine dashed line adapted cleanly to light vs dark basemaps
+// 2000 Initial Boundary: fine dashed line adapted cleanly to light vs dark basemaps & zoom density
 const lightBoundaryStyle = new Style({
   stroke: new Stroke({
     color: 'rgba(71, 85, 105, 0.78)',
@@ -868,12 +869,46 @@ const darkBoundaryStyle = new Style({
     lineDash: [4, 3],
   }),
 })
+const lightBoundarySubtleStyle = new Style({
+  stroke: new Stroke({
+    color: 'rgba(71, 85, 105, 0.44)',
+    width: 0.75,
+    lineDash: [3, 3],
+  }),
+})
+const darkBoundarySubtleStyle = new Style({
+  stroke: new Stroke({
+    color: 'rgba(203, 213, 225, 0.50)',
+    width: 0.75,
+    lineDash: [3, 3],
+  }),
+})
+
+function getBoundaryZoomTier(zoom: number): number {
+  if (zoom < 8.6) return 0
+  if (zoom < 10.2) return 1
+  return 2
+}
+
+let lastBoundaryZoomTier = -1
 
 const initialBoundaryLayer = new VectorLayer({
   source: initialBoundarySource,
   visible: props.layers.initialBoundary,
   zIndex: 25,
-  style: () => (isDarkBasemap.value ? darkBoundaryStyle : lightBoundaryStyle),
+  style: () => {
+    const count = props.summary?.glacierCount ?? 0
+    if (count > 40) {
+      const tier = getBoundaryZoomTier(currentZoom.value)
+      if (tier === 0) return undefined
+      if (tier === 1) {
+        return isDarkBasemap.value
+          ? darkBoundarySubtleStyle
+          : lightBoundarySubtleStyle
+      }
+    }
+    return isDarkBasemap.value ? darkBoundaryStyle : lightBoundaryStyle
+  },
 })
 
 // Selected glacier crisp amber/gold outline (adapted to light & dark basemaps)
@@ -923,6 +958,7 @@ function buildGlacierLabelStyle(feature: FeatureLike): Style | undefined {
   if (!isSelected) {
     const rank = Number(feature.get('areaRank') ?? 0)
     const z = currentZoom.value
+    if (z < 8.5 && rank >= 18) return undefined
     if (z < 9.5 && rank >= 40) return undefined
     if (z < 11.2 && rank >= 120) return undefined
   }
@@ -1164,6 +1200,13 @@ function scheduleZoomLodUpdate() {
 
   currentZoom.value = zoom
   glacierLabelsLayer.changed()
+
+  const boundaryTier = getBoundaryZoomTier(zoom)
+  if (boundaryTier !== lastBoundaryZoomTier) {
+    lastBoundaryZoomTier = boundaryTier
+    initialBoundaryLayer.changed()
+  }
+
   const nextLevel = getZoomLod(zoom).levelIndex
   if (nextLevel === lastZoomLodLevel) return
   lastZoomLodLevel = nextLevel
@@ -2008,19 +2051,19 @@ function scheduleBackgroundHeaderWarmup() {
   const gen = ++warmupGeneration
   const total = manifest.frames.length
   const anchor = clampFrameIndex(props.yearIndex)
-  // Build a bounded priority order: forward window around active year + decadal milestones
+  // Build a bounded priority order: forward window around active year + endpoints
+  const warmupLimit = Math.min(total, 12, Math.max(4, SOURCE_CACHE_SIZE - 4))
   const order: number[] = []
   const seen = new Set<number>([anchor])
   const pushIdx = (i: number) => {
     const idx = ((i % total) + total) % total
-    if (!seen.has(idx) && order.length < Math.min(total, SOURCE_CACHE_SIZE - 4)) {
+    if (!seen.has(idx) && order.length < warmupLimit) {
       seen.add(idx)
       order.push(idx)
     }
   }
-  for (let offset = 1; offset <= 16; offset++) pushIdx(anchor + offset)
-  for (let offset = 1; offset <= 6; offset++) pushIdx(anchor - offset)
-  for (let i = 0; i < total; i += 10) pushIdx(i)
+  for (let offset = 1; offset <= 8; offset++) pushIdx(anchor + offset)
+  for (let offset = 1; offset <= 2; offset++) pushIdx(anchor - offset)
   pushIdx(0)
   pushIdx(total - 1)
 
@@ -2047,11 +2090,11 @@ function scheduleBackgroundHeaderWarmup() {
     }
 
     if (!disposed && gen === warmupGeneration && cursor < order.length) {
-      warmupTimer = setTimeout(() => void stepWarmup(), 55)
+      warmupTimer = setTimeout(() => void stepWarmup(), 140)
     }
   }
 
-  warmupTimer = setTimeout(() => void stepWarmup(), 420)
+  warmupTimer = setTimeout(() => void stepWarmup(), 650)
 }
 
 // ---------------- Vector Overlays & Scale-Aware Labels ----------------
@@ -2070,6 +2113,15 @@ async function loadInitialOutlines() {
     }) as Feature<Geometry>[]
 
     initialBoundarySource.clear()
+    boundaryByRgiId.clear()
+    for (const feat of features) {
+      const id = String(feat.get('rgiId') ?? '')
+      if (id) {
+        const list = boundaryByRgiId.get(id)
+        if (list) list.push(feat)
+        else boundaryByRgiId.set(id, [feat])
+      }
+    }
     initialBoundarySource.addFeatures(features)
     outlinesLoadedUrl = url
     refreshSelectedHighlight()
@@ -2113,10 +2165,8 @@ function refreshSelectedHighlight() {
     return
   }
 
-  // Highlight selected glacier's 2000 boundary (encloses both active ice and retreated zone)
-  const initialMatches = initialBoundarySource
-    .getFeatures()
-    .filter((f) => String(f.get('rgiId') ?? '') === targetId)
+  // Highlight selected glacier's 2000 boundary via O(1) index (encloses both active ice and retreated zone)
+  const initialMatches = boundaryByRgiId.get(targetId) ?? []
 
   for (const feat of initialMatches) {
     const geom = feat.getGeometry()
@@ -2320,7 +2370,8 @@ function flyToGlacierById(rgiId: string | null) {
     return
   }
 
-  const glacier = props.summary?.glaciers.find((g) => g.rgiId === rgiId)
+  const idx = glacierIndexLookup.value.get(rgiId)
+  const glacier = idx !== undefined ? (props.summary?.glaciers[idx] ?? null) : null
   if (!glacier) return
 
   const extent =
@@ -2479,9 +2530,9 @@ onMounted(() => {
     calloutDismissed.value = false
     anchorScreen.value = { x: pixel[0], y: pixel[1] }
 
-    const glacierItem = hitRgiId
-      ? props.summary?.glaciers.find((g) => g.rgiId === hitRgiId) ?? null
-      : null
+    const hitIdx = hitRgiId ? glacierIndexLookup.value.get(hitRgiId) : undefined
+    const glacierItem =
+      hitIdx !== undefined ? (props.summary?.glaciers[hitIdx] ?? null) : null
 
     // Immediately show callout with fast fallback elevation, then refine from elevation COG
     const probeSeq = ++pixelProbeSeq
@@ -2629,6 +2680,7 @@ watch(
   () => props.summary,
   () => {
     rebuildGlacierLabels()
+    initialBoundaryLayer.changed()
     refreshSelectedHighlight()
   },
 )

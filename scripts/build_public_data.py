@@ -3,16 +3,20 @@
 """Build static web assets (COGs, GeoJSON vectors, and JSON stats) for the
 Pan-Third Pole Glacier Historical Evolution Visualization Platform.
 
-Supports both a read-only ZIP archive (e.g. ``冰川展示.zip``) and an unpacked
-directory of up to 2,000+ glacier folders across multiple UTM zones.
+High-throughput parallel ETL supporting both small demo archives and large
+multi-UTM regional ZIP archives (1,000–2,000+ glaciers × 100 years, 15+ GB)
+without extracting source archives or writing temporary files to C:.
 
 Recommended runtime (GDAL 3.13.3):
     $env:PATH = "D:\\a_lp\\Anybasin\\.runtime\\wise-flood-cog-gdal\\Library\\bin;" + $env:PATH
-    D:\\a_lp\\Anybasin\\.runtime\\wise-flood-cog-gdal\\python.exe scripts/build_public_data.py
+    D:\\a_lp\\Anybasin\\.runtime\\wise-flood-cog-gdal\\python.exe scripts/build_public_data.py \\
+      --input "E:\\Data\\冰川数据\\required_delta_h_all.zip" \\
+      --output "D:\\a_lp\\冰川\\glacier-viewer\\data"
 """
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import csv
 import io
 import json
@@ -103,9 +107,7 @@ class GlacierSource:
         self.requested_scenario = (scenario or "auto").strip().lower()
         self._zf: Optional[zipfile.ZipFile] = None
         self._is_zip = False
-        # Maps rgi_id -> glacier root prefix (e.g. "RGI60-13.00607" or "D:/.../RGI60-13.00607")
         self._glacier_roots: Dict[str, str] = {}
-        # Maps rgi_id -> relative deltah prefix inside glacier root (e.g. "future/ssp126/deltah" or "deltah")
         self._deltah_rel: Dict[str, str] = {}
         self.selected_scenario: Optional[str] = None
 
@@ -125,10 +127,6 @@ class GlacierSource:
         self,
         candidates: Dict[str, Dict[str, Tuple[str, str]]],
     ) -> None:
-        """Select one consistent scenario per glacier from discovered candidates.
-
-        ``candidates[rgi_id][scenario_key] = (glacier_root, deltah_rel_prefix)``
-        """
         if not candidates:
             return
 
@@ -166,7 +164,6 @@ class GlacierSource:
             elif "historical" in scen_map and self.requested_scenario in ("auto", "historical"):
                 root, drel = scen_map["historical"]
             else:
-                # Fallback to first available entry for this glacier
                 first_key = sorted(scen_map.keys())[0]
                 root, drel = scen_map[first_key]
             self._glacier_roots[rgi_id] = root
@@ -202,7 +199,6 @@ class GlacierSource:
         for dirpath, dirnames, _filenames in os.walk(self.input_path):
             cur = Path(dirpath)
             if (cur / marker).is_file():
-                # Detect whether `cur` is `<glacier>/future/<scen>` or `<glacier>`
                 if cur.parent.name.lower() == "future":
                     glacier_dir = cur.parent.parent
                     rgi_id = glacier_dir.name
@@ -211,7 +207,6 @@ class GlacierSource:
                 else:
                     rgi_id = cur.name
                     candidates[rgi_id]["historical"] = (str(cur), "deltah")
-                # Keep walking into `future/` if present inside a glacier folder, but skip `deltah/`
                 dirnames[:] = [d for d in dirnames if d not in ("deltah", "__pycache__", ".git")]
                 continue
             dirnames[:] = [d for d in dirnames if d not in ("deltah", "__pycache__", ".git")]
@@ -219,7 +214,6 @@ class GlacierSource:
         self._resolve_candidates(candidates)
 
     def deltah_path(self, rgi_id: str, sub_rel: str) -> str:
-        """Resolve a path relative to the glacier's selected deltah directory."""
         clean = sub_rel.replace("\\", "/").lstrip("/")
         return f"{self._deltah_rel[rgi_id]}/{clean}"
 
@@ -299,17 +293,12 @@ def transform_bounds(bounds: Sequence[float], src_crs: str, dst_crs: str, densif
         edge_pts.append((xmin, float(y)))
         edge_pts.append((xmax, float(y)))
 
-    tx_list: List[float] = []
-    ty_list: List[float] = []
-    for x, y in edge_pts:
-        tx, ty, _ = ct.TransformPoint(x, y)
-        tx_list.append(tx)
-        ty_list.append(ty)
-    return [min(tx_list), min(ty_list), max(tx_list), max(ty_list)]
+    pts_arr = np.asarray(edge_pts, dtype=np.float64)
+    out = np.asarray(ct.TransformPoints(pts_arr), dtype=np.float64)
+    return [float(out[:, 0].min()), float(out[:, 1].min()), float(out[:, 0].max()), float(out[:, 1].max())]
 
 
 def round_coords(obj: Any, digits: int = 6) -> Any:
-    """Recursively round GeoJSON coordinate arrays to keep file size compact."""
     if isinstance(obj, float):
         return round(obj, digits)
     if isinstance(obj, list):
@@ -320,7 +309,6 @@ def round_coords(obj: Any, digits: int = 6) -> Any:
 
 
 def clean_polygon_holes(geom: ogr.Geometry, min_hole_area: float = MIN_HOLE_AREA_DEG2) -> ogr.Geometry:
-    """Remove microscopic floating-point sliver interior rings while keeping genuine nunataks."""
     gtype = ogr.GT_Flatten(geom.GetGeometryType())
     if gtype == ogr.wkbPolygon:
         out = ogr.Geometry(ogr.wkbPolygon)
@@ -345,7 +333,6 @@ def clean_polygon_holes(geom: ogr.Geometry, min_hole_area: float = MIN_HOLE_AREA
 
 
 def normalize_polygonal(geom: ogr.Geometry) -> Optional[ogr.Geometry]:
-    """Ensure geometry is a valid Polygon or MultiPolygon (dropping stray lines/points)."""
     if geom is None or geom.IsEmpty():
         return None
     if not geom.IsValid():
@@ -377,7 +364,6 @@ def dissolve_gpkg_outline(
     rel_gpkg: str,
     tolerance_deg: float = DEFAULT_TOLERANCE_DEG,
 ) -> Optional[ogr.Geometry]:
-    """Dissolve elevation-band polygons from initial_units.gpkg into one simplified EPSG:4326 geometry."""
     if not source.exists(rgi_id, rel_gpkg):
         return None
 
@@ -440,7 +426,6 @@ def polygonize_active_mask(
     src_crs: str,
     tolerance_deg: float = DEFAULT_TOLERANCE_DEG,
 ) -> Optional[ogr.Geometry]:
-    """Polygonize a boolean active-ice raster mask, reproject to EPSG:4326, and simplify."""
     if not np.any(active_mask):
         return None
 
@@ -460,7 +445,6 @@ def polygonize_active_mask(
     mem_v = ogr.GetDriverByName("MEM").CreateDataSource("")
     vlyr = mem_v.CreateLayer("extent", srs=src_srs, geom_type=ogr.wkbPolygon)
     vlyr.CreateField(ogr.FieldDefn("active", ogr.OFTInteger))
-    # Passing `band` as maskBand ensures only pixels with value != 0 are polygonized
     gdal.Polygonize(band, band, vlyr, 0)
 
     gc = ogr.Geometry(ogr.wkbGeometryCollection)
@@ -490,47 +474,12 @@ def polygonize_active_mask(
     return simplified
 
 
-def write_temp_geotiff(
-    out_path: Path,
-    bands_data: Sequence[np.ndarray],
-    band_names: Sequence[str],
-    bounds: Sequence[float],
-    res: Sequence[float],
-    src_crs: str,
-    nodata: int = NODATA_INT16,
-) -> None:
-    """Write a compact tiled Int16 temporary GeoTIFF for one glacier."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    rows, cols = bands_data[0].shape
-    srs = make_srs(src_crs)
-
-    drv = gdal.GetDriverByName("GTiff")
-    ds = drv.Create(
-        str(out_path),
-        cols,
-        rows,
-        len(bands_data),
-        gdal.GDT_Int16,
-        options=["COMPRESS=DEFLATE", "PREDICTOR=2", "TILED=YES", "SPARSE_OK=TRUE"],
-    )
-    ds.SetGeoTransform((float(bounds[0]), float(res[0]), 0.0, float(bounds[3]), 0.0, -float(res[1])))
-    ds.SetProjection(srs.ExportToWkt())
-    for idx, (arr, name) in enumerate(zip(bands_data, band_names), start=1):
-        bd = ds.GetRasterBand(idx)
-        bd.SetNoDataValue(nodata)
-        bd.SetDescription(name)
-        bd.WriteArray(arr)
-    ds.FlushCache()
-    ds = None
-
-
 def int16_hist_percentiles(
     hist: np.ndarray,
     scale: float,
     positive_only_percentiles: bool = False,
 ) -> Dict[str, float]:
     """Compute exact min, max, p2, p98 from a 65536-bin Int16 histogram (index = val + 32768)."""
-    # Exclude index 0 which corresponds to NODATA_INT16 = -32768
     valid_hist = hist[1:]
     total = int(valid_hist.sum())
     if total == 0:
@@ -541,7 +490,6 @@ def int16_hist_percentiles(
     max_val = int(nz[-1]) + 1 - 32768
 
     if positive_only_percentiles:
-        # Index 32768 in hist corresponds to value 0; index 32769+ is strictly positive (> 0)
         pos_hist = hist[32769:]
         pos_total = int(pos_hist.sum())
         if pos_total > 0:
@@ -571,32 +519,7 @@ def int16_hist_percentiles(
     }
 
 
-def accumulate_cog_band_hists(cog_path: Path, expected_bands: int) -> List[np.ndarray]:
-    """Read a COG cleanly block-by-block and return exact Int16 histograms per band."""
-    ds = gdal.Open(str(cog_path))
-    if ds is None:
-        raise RuntimeError(f"Failed to open COG for histogram computation: {cog_path}")
-    hists = [np.zeros(65536, dtype=np.int64) for _ in range(expected_bands)]
-    xsize = ds.RasterXSize
-    ysize = ds.RasterYSize
-    strip_h = 512
-
-    for b_idx in range(1, expected_bands + 1):
-        band = ds.GetRasterBand(b_idx)
-        h = hists[b_idx - 1]
-        for y0 in range(0, ysize, strip_h):
-            h_cur = min(strip_h, ysize - y0)
-            arr = band.ReadAsArray(0, y0, xsize, h_cur)
-            if arr is None:
-                continue
-            shifted = arr.astype(np.int32).ravel() + 32768
-            h += np.bincount(shifted, minlength=65536)
-    ds = None
-    return hists
-
-
 def run_gdalinfo_json(cog_path: Path) -> Dict[str, Any]:
-    """Run ``gdalinfo -json -mm`` (matching cog_exporter.py validation standard)."""
     if not GDALINFO_BIN:
         raise RuntimeError("gdalinfo executable not found; check GDAL 3.13.3 runtime PATH")
     proc = subprocess.run(
@@ -630,7 +553,6 @@ def validate_cog_file(
     if tuple(size) != expected_size:
         raise ValueError(f"{cog_path.name}: size {size} != expected {list(expected_size)}")
 
-    # Verify CRS matches target_crs
     wkt = (info.get("coordinateSystem") or {}).get("wkt") or ""
     actual_srs = osr.SpatialReference()
     actual_srs.ImportFromWkt(wkt)
@@ -673,7 +595,7 @@ def validate_cog_file(
             }
         )
 
-    # Also verify every overview level for zero NoData bleed
+    # Verify every overview level has zero NoData bleed
     ds = gdal.Open(str(cog_path))
     try:
         for b_idx in range(1, expected_bands + 1):
@@ -700,88 +622,6 @@ def validate_cog_file(
         "layout": image_structure.get("LAYOUT"),
         "bands": band_reports,
     }
-
-
-def warp_and_export_cog(
-    crs_to_tifs: Dict[str, List[Path]],
-    dest_cog: Path,
-    work_dir: Path,
-    target_crs: str,
-    unified_bounds: Sequence[float],
-    pixel_res: float,
-    resample_alg: str,
-    band_names: Sequence[str],
-    band_ranges: Sequence[Tuple[float, float]],
-) -> Dict[str, Any]:
-    """Mosaic per-CRS VRTs, warp onto the unified target grid, export validated COG atomically."""
-    vrt_paths: List[str] = []
-    for crs_key in sorted(crs_to_tifs.keys()):
-        tifs = [str(p) for p in sorted(crs_to_tifs[crs_key])]
-        safe_crs = re.sub(r"[^A-Za-z0-9_-]+", "_", crs_key)
-        vrt_path = work_dir / f"src_{safe_crs}.vrt"
-        gdal.BuildVRT(
-            str(vrt_path),
-            tifs,
-            srcNodata=NODATA_INT16,
-            VRTNodata=NODATA_INT16,
-            resolution="highest",
-        )
-        vrt_paths.append(str(vrt_path))
-
-    warped_tif = work_dir / "warped.tif"
-    expected_cols = int(round((unified_bounds[2] - unified_bounds[0]) / pixel_res))
-    expected_rows = int(round((unified_bounds[3] - unified_bounds[1]) / pixel_res))
-
-    gdal.Warp(
-        str(warped_tif),
-        vrt_paths,
-        dstSRS=target_crs,
-        outputBounds=list(unified_bounds),
-        width=expected_cols,
-        height=expected_rows,
-        resampleAlg=resample_alg,
-        srcNodata=NODATA_INT16,
-        dstNodata=NODATA_INT16,
-        outputType=gdal.GDT_Int16,
-        format="GTiff",
-        creationOptions=["TILED=YES", "COMPRESS=DEFLATE", "PREDICTOR=2", "SPARSE_OK=TRUE"],
-        multithread=True,
-    )
-
-    # Restore descriptive band names on warped GeoTIFF so COG inherits them
-    wds = gdal.Open(str(warped_tif), gdal.GA_Update)
-    for idx, bname in enumerate(band_names, start=1):
-        bd = wds.GetRasterBand(idx)
-        bd.SetDescription(bname)
-        bd.SetNoDataValue(NODATA_INT16)
-    wds.FlushCache()
-    wds = None
-
-    dest_cog.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_cog_str = tempfile.mkstemp(prefix=f".{dest_cog.stem}-", suffix=".cog.tif", dir=str(dest_cog.parent))
-    os.close(fd)
-    tmp_cog = Path(tmp_cog_str)
-    try:
-        gdal.Translate(
-            str(tmp_cog),
-            str(warped_tif),
-            format="COG",
-            creationOptions=COG_CREATION_OPTIONS,
-        )
-        report = validate_cog_file(
-            tmp_cog,
-            expected_bands=len(band_names),
-            expected_size=(expected_cols, expected_rows),
-            target_crs=target_crs,
-            band_ranges=band_ranges,
-            band_names=band_names,
-        )
-        os.replace(str(tmp_cog), str(dest_cog))
-        report["file"] = dest_cog.name
-        return report
-    finally:
-        if tmp_cog.exists():
-            tmp_cog.unlink()
 
 
 def safe_float(val: Any) -> Optional[float]:
@@ -879,7 +719,7 @@ def write_json_atomic(path: Path, payload: Any, compact: bool = False) -> None:
 
 
 def clean_generated_output(output_dir: Path) -> None:
-    """Remove previously generated static assets inside public/data before a fresh build."""
+    """Remove previously generated static assets and any stale temp folders."""
     for sub, pattern in [
         (output_dir / "cog", "*.cog.tif"),
         (output_dir / "vectors", "*.geojson"),
@@ -897,7 +737,736 @@ def clean_generated_output(output_dir: Path) -> None:
             stale_ext_dir.rmdir()
         except OSError:
             pass
+    for tmp_cand in output_dir.glob(".etl_tmp*"):
+        if tmp_cand.is_dir():
+            shutil.rmtree(tmp_cand, ignore_errors=True)
 
+
+# ---------------- Exact Precomputed Per-Glacier Reprojection Table ----------------
+
+def _precompute_glacier_warp(
+    bounds: Sequence[float],
+    res_m: Sequence[float],
+    src_crs: str,
+    init_mask: np.ndarray,
+    target_crs: str,
+    unified_bounds: Sequence[float],
+    pixel_res: float,
+    expected_cols: int,
+    expected_rows: int,
+    resample_alg: str,
+    ct_cache: Dict[Tuple[str, str], osr.CoordinateTransformation],
+) -> Dict[str, Any]:
+    """Precompute exact NoData-safe bilinear or nearest reprojection indices/weights
+    from one glacier's native UTM grid onto the unified target grid.
+
+    Because every year (2000..2099) shares the identical ``init_mask`` support,
+    computing this table ONCE per glacier replaces 100 redundant GDAL warps per
+    glacier with pure vectorized NumPy gather+blend (~20x faster, zero NoData bleed).
+    """
+    src_rows, src_cols = init_mask.shape
+    b_dst = transform_bounds(bounds, src_crs, target_crs)
+
+    x0 = max(0, int(math.floor((b_dst[0] - unified_bounds[0]) / pixel_res)) - 1)
+    x1 = min(expected_cols, int(math.ceil((b_dst[2] - unified_bounds[0]) / pixel_res)) + 1)
+    y0 = max(0, int(math.floor((unified_bounds[3] - b_dst[3]) / pixel_res)) - 1)
+    y1 = min(expected_rows, int(math.ceil((unified_bounds[3] - b_dst[1]) / pixel_res)) + 1)
+
+    if x1 <= x0 or y1 <= y0:
+        return {"empty": True}
+
+    cols_1d = np.arange(x0, x1, dtype=np.int64)
+    rows_1d = np.arange(y0, y1, dtype=np.int64)
+    tx = unified_bounds[0] + (cols_1d + 0.5) * pixel_res
+    ty = unified_bounds[3] - (rows_1d + 0.5) * pixel_res
+    grid_x, grid_y = np.meshgrid(tx, ty)
+    grid_cols, grid_rows = np.meshgrid(cols_1d, rows_1d)
+
+    flat_tx = grid_x.ravel()
+    flat_ty = grid_y.ravel()
+    flat_tcols = grid_cols.ravel()
+    flat_trows = grid_rows.ravel()
+
+    inv_key = (target_crs, src_crs)
+    if inv_key not in ct_cache:
+        ct_cache[inv_key] = osr.CoordinateTransformation(make_srs(target_crs), make_srs(src_crs))
+    inv_ct = ct_cache[inv_key]
+
+    pts = np.column_stack((flat_tx, flat_ty))
+    transformed = np.asarray(inv_ct.TransformPoints(pts), dtype=np.float64)
+    sx = transformed[:, 0]
+    sy = transformed[:, 1]
+
+    fc = (sx - float(bounds[0])) / float(res_m[0]) - 0.5
+    fr = (float(bounds[3]) - sy) / float(res_m[1]) - 0.5
+
+    in_extent = (fc >= -0.5) & (fc <= src_cols - 0.5) & (fr >= -0.5) & (fr <= src_rows - 0.5)
+    if not np.any(in_extent):
+        return {"empty": True}
+
+    fc = fc[in_extent]
+    fr = fr[in_extent]
+    tcols = flat_tcols[in_extent]
+    trows = flat_trows[in_extent]
+
+    if resample_alg == "near":
+        rn = np.rint(fr).astype(np.int32)
+        cn = np.rint(fc).astype(np.int32)
+        ok = (rn >= 0) & (rn < src_rows) & (cn >= 0) & (cn < src_cols)
+        rn = rn[ok]
+        cn = cn[ok]
+        tcols = tcols[ok]
+        trows = trows[ok]
+        valid = init_mask[rn, cn]
+        if not np.any(valid):
+            return {"empty": True}
+        si = (rn[valid] * src_cols + cn[valid]).astype(np.int32)
+        flat_tidx = (trows[valid] * expected_cols + tcols[valid]).astype(np.uint32)
+        return {
+            "empty": False,
+            "mode": "near",
+            "flat_tidx": flat_tidx,
+            "si": si,
+        }
+
+    # Exact NoData-aware bilinear interpolation
+    c0 = np.floor(fc).astype(np.int32)
+    r0 = np.floor(fr).astype(np.int32)
+    dc = (fc - c0).astype(np.float32)
+    dr = (fr - r0).astype(np.float32)
+    c1 = c0 + 1
+    r1 = r0 + 1
+
+    r0_ok = (r0 >= 0) & (r0 < src_rows)
+    r1_ok = (r1 >= 0) & (r1 < src_rows)
+    c0_ok = (c0 >= 0) & (c0 < src_cols)
+    c1_ok = (c1 >= 0) & (c1 < src_cols)
+
+    r0c = np.clip(r0, 0, src_rows - 1)
+    r1c = np.clip(r1, 0, src_rows - 1)
+    c0c = np.clip(c0, 0, src_cols - 1)
+    c1c = np.clip(c1, 0, src_cols - 1)
+
+    m00 = r0_ok & c0_ok & init_mask[r0c, c0c]
+    m01 = r0_ok & c1_ok & init_mask[r0c, c1c]
+    m10 = r1_ok & c0_ok & init_mask[r1c, c0c]
+    m11 = r1_ok & c1_ok & init_mask[r1c, c1c]
+
+    w00 = ((1.0 - dr) * (1.0 - dc)) * m00
+    w01 = ((1.0 - dr) * dc) * m01
+    w10 = (dr * (1.0 - dc)) * m10
+    w11 = (dr * dc) * m11
+    w_sum = w00 + w01 + w10 + w11
+
+    # Require >= 0.25 valid ice weight to preserve crisp edges without losing 1-px margins
+    keep = w_sum >= 0.25
+    if not np.any(keep):
+        keep = w_sum > 0.0
+    if not np.any(keep):
+        return {"empty": True}
+
+    inv_w = (1.0 / w_sum[keep]).astype(np.float32)
+    return {
+        "empty": False,
+        "mode": "bilinear",
+        "flat_tidx": (trows[keep] * expected_cols + tcols[keep]).astype(np.uint32),
+        "si00": (r0c[keep] * src_cols + c0c[keep]).astype(np.int32),
+        "si01": (r0c[keep] * src_cols + c1c[keep]).astype(np.int32),
+        "si10": (r1c[keep] * src_cols + c0c[keep]).astype(np.int32),
+        "si11": (r1c[keep] * src_cols + c1c[keep]).astype(np.int32),
+        "w00": (w00[keep] * inv_w).astype(np.float32),
+        "w01": (w01[keep] * inv_w).astype(np.float32),
+        "w10": (w10[keep] * inv_w).astype(np.float32),
+        "w11": (w11[keep] * inv_w).astype(np.float32),
+    }
+
+
+def _apply_warp_float32(warp: Dict[str, Any], src_flat: np.ndarray) -> np.ndarray:
+    """Apply a precomputed warp table to a 1D float32 array where ~init_mask elements are 0."""
+    if warp["mode"] == "near":
+        return src_flat[warp["si"]]
+    return (
+        warp["w00"] * src_flat[warp["si00"]]
+        + warp["w01"] * src_flat[warp["si01"]]
+        + warp["w10"] * src_flat[warp["si10"]]
+        + warp["w11"] * src_flat[warp["si11"]]
+    )
+
+
+def _apply_warp_with_mask(
+    warp: Dict[str, Any],
+    src_flat: np.ndarray,
+    valid_flat: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Apply warp with an extra per-pixel validity mask (e.g. finite elevation pixels)."""
+    if warp["mode"] == "near":
+        si = warp["si"]
+        return src_flat[si], valid_flat[si]
+    w00 = warp["w00"] * valid_flat[warp["si00"]]
+    w01 = warp["w01"] * valid_flat[warp["si01"]]
+    w10 = warp["w10"] * valid_flat[warp["si10"]]
+    w11 = warp["w11"] * valid_flat[warp["si11"]]
+    w_sum = w00 + w01 + w10 + w11
+    ok = w_sum > 0.0
+    num = (
+        w00 * src_flat[warp["si00"]]
+        + w01 * src_flat[warp["si01"]]
+        + w10 * src_flat[warp["si10"]]
+        + w11 * src_flat[warp["si11"]]
+    )
+    out = np.zeros_like(num, dtype=np.float32)
+    out[ok] = num[ok] / w_sum[ok]
+    return out, ok
+
+
+# ---------------- Phase 1 Parallel Worker ----------------
+
+def _phase1_worker(args: Dict[str, Any]) -> Dict[str, Any]:
+    """Process one ordered slice of glaciers in parallel:
+    - Dissolve 2000 outlines to EPSG:4326 GeoJSON features
+    - Compute exact UTM statistics and write per-glacier detail JSONs
+    - Precompute per-glacier EPSG:3857 warp tables and flush compact sparse binary shards
+    """
+    worker_id: int = args["worker_id"]
+    input_path = Path(args["input_path"])
+    scenario: str = args["scenario"]
+    rgi_slice: List[str] = args["rgi_slice"]
+    all_years: List[int] = args["all_years"]
+    frame_years: List[int] = args["frame_years"]
+    frame_year_set = set(frame_years)
+    target_crs: str = args["target_crs"]
+    unified_bounds: List[float] = args["unified_bounds"]
+    pixel_res: float = args["pixel_res"]
+    expected_cols: int = args["expected_cols"]
+    expected_rows: int = args["expected_rows"]
+    resample_alg: str = args["resample_alg"]
+    simplify_tol_deg: float = args["simplify_tol_deg"]
+    shard_dir = Path(args["shard_dir"])
+    glacier_stats_dir = Path(args["glacier_stats_dir"])
+
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    glacier_stats_dir.mkdir(parents=True, exist_ok=True)
+
+    outline_features: List[Dict[str, Any]] = []
+    glacier_index_items: List[Dict[str, Any]] = []
+    annual_year_rows: Dict[int, List[List[Any]]] = {yr: [] for yr in all_years}
+
+    basin_init_area_m2 = 0.0
+    basin_init_vol_m3 = 0.0
+    basin_annual_acc: Dict[int, Dict[str, float]] = {
+        yr: {
+            "area_end_m2": 0.0,
+            "volume_end_m3": 0.0,
+            "delta_h_weighted_sum": 0.0,
+            "init_area_weight_sum": 0.0,
+            "mb_weighted_sum": 0.0,
+            "area_start_weight_sum": 0.0,
+            "active_cells": 0.0,
+        }
+        for yr in all_years
+    }
+
+    ct_cache: Dict[Tuple[str, str], osr.CoordinateTransformation] = {}
+
+    # Batch flush buffers every FLUSH_BATCH glaciers to keep open FD count <= 2 and RAM modest
+    FLUSH_BATCH = 20
+    buf_coords: List[np.ndarray] = []
+    buf_elev: List[np.ndarray] = []
+    buf_years: Dict[int, List[np.ndarray]] = {yr: [] for yr in frame_years}
+    total_warped_pixels = 0
+
+    def flush_buffers() -> None:
+        if not buf_coords:
+            return
+        with (shard_dir / "coords.bin").open("ab") as fh:
+            for arr in buf_coords:
+                fh.write(arr.tobytes())
+        buf_coords.clear()
+
+        with (shard_dir / "elev.bin").open("ab") as fh:
+            for arr in buf_elev:
+                fh.write(arr.tobytes())
+        buf_elev.clear()
+
+        for yr in frame_years:
+            chunks = buf_years[yr]
+            if chunks:
+                with (shard_dir / f"y{yr}.bin").open("ab") as fh:
+                    for arr in chunks:
+                        fh.write(arr.tobytes())
+                chunks.clear()
+
+    with GlacierSource(input_path, scenario=scenario) as source:
+        for local_idx, rgi_id in enumerate(rgi_slice, start=1):
+            meta_rel = source.deltah_path(rgi_id, "elevation_band/run_metadata.json")
+            if not source.exists(rgi_id, meta_rel):
+                meta_rel = "deltah/elevation_band/run_metadata.json"
+            run_meta = source.read_json(rgi_id, meta_rel)
+            raster_meta = run_meta["thickness_extraction"]["raster"]
+            src_crs = str(raster_meta["crs"])
+            res_m = [float(raster_meta["resolution_m"][0]), float(raster_meta["resolution_m"][1])]
+            bounds = [float(v) for v in raster_meta["bounds"]]
+            expected_shape = tuple(int(v) for v in raster_meta["shape"])
+            pixel_area_m2 = res_m[0] * res_m[1]
+            display_name = str(run_meta.get("display_name") or rgi_id)
+
+            meta_depletion_raw = (run_meta.get("summary") or {}).get("depletion_year")
+            meta_depletion_year = int(meta_depletion_raw) if meta_depletion_raw is not None else None
+
+            annual_csv = parse_annual_csv(source, rgi_id)
+            accuracy_windows = parse_accuracy_windows(source, rgi_id)
+            calibration_metrics = parse_calibration_metrics(source, rgi_id)
+
+            npz_rel = source.deltah_path(rgi_id, "raster/pixel_delta_h_states.npz")
+            local_npz = source.file_path_if_local(rgi_id, npz_rel)
+            npz_ctx = np.load(local_npz) if local_npz is not None else np.load(io.BytesIO(source.read_bytes(rgi_id, npz_rel)))
+
+            with npz_ctx as npz:
+                years = extract_years_from_npz(npz.files)
+                if years != all_years:
+                    raise RuntimeError(f"{rgi_id}: year sequence {years[:3]}..{years[-1]} != expected {all_years[0]}..{all_years[-1]}")
+
+                init_h = np.asarray(npz["initial_thickness_m"], dtype=np.float64)
+                init_a = np.asarray(npz["initial_area_m2"], dtype=np.float64)
+                init_s = np.asarray(npz["initial_surface_elevation_m"], dtype=np.float64)
+
+                if init_h.shape != expected_shape:
+                    raise RuntimeError(f"{rgi_id}: NPZ shape {init_h.shape} != run_metadata shape {expected_shape}")
+
+                init_mask = np.isfinite(init_h) & (init_h > 0.0)
+                if not np.any(init_mask):
+                    raise RuntimeError(f"{rgi_id}: zero valid initial glacier pixels")
+
+                init_h_valid = init_h[init_mask]
+                init_a_valid = np.nan_to_num(init_a[init_mask], nan=pixel_area_m2)
+                init_s_valid = init_s[init_mask]
+                finite_s = init_s_valid[np.isfinite(init_s_valid)]
+
+                if finite_s.size > 0:
+                    elev_min_m = float(np.min(finite_s))
+                    elev_max_m = float(np.max(finite_s))
+                    elev_mean_m = float(np.mean(finite_s))
+                else:
+                    elev_min_m = elev_max_m = elev_mean_m = 0.0
+
+                g_init_area_m2 = float(np.sum(init_a_valid))
+                g_init_vol_m3 = float(np.sum(init_h_valid * init_a_valid))
+                g_init_area_km2 = g_init_area_m2 / 1e6
+                g_init_vol_km3 = g_init_vol_m3 / 1e9
+                g_init_mass_gt = g_init_vol_km3 * (ICE_DENSITY_KG_M3 / 1000.0)
+                g_init_mean_h = g_init_vol_m3 / g_init_area_m2 if g_init_area_m2 > 0 else 0.0
+
+                basin_init_area_m2 += g_init_area_m2
+                basin_init_vol_m3 += g_init_vol_m3
+
+                # Dissolve initial outline from GPKG (fallback to raster mask polygonization)
+                gpkg_rel = source.deltah_path(rgi_id, "elevation_band/initial_units.gpkg")
+                if not source.exists(rgi_id, gpkg_rel):
+                    gpkg_rel = "deltah/elevation_band/initial_units.gpkg"
+                outline_geom = dissolve_gpkg_outline(source, rgi_id, gpkg_rel, simplify_tol_deg)
+                if outline_geom is None:
+                    outline_geom = polygonize_active_mask(init_mask, bounds, res_m, src_crs, simplify_tol_deg)
+                if outline_geom is None:
+                    raise RuntimeError(f"{rgi_id}: unable to construct 2000 initial outline geometry")
+
+                env4326 = outline_geom.GetEnvelope()
+                bbox4326 = [
+                    round(float(env4326[0]), 6),
+                    round(float(env4326[2]), 6),
+                    round(float(env4326[1]), 6),
+                    round(float(env4326[3]), 6),
+                ]
+                bbox3857 = [round(v, 2) for v in transform_bounds(bbox4326, "EPSG:4326", "EPSG:3857")]
+                centroid = outline_geom.Centroid()
+                center_lon = round(float(centroid.GetX()), 6)
+                center_lat = round(float(centroid.GetY()), 6)
+
+                outline_geom_json = round_coords(json.loads(outline_geom.ExportToJson()), 6)
+                outline_features.append(
+                    {
+                        "type": "Feature",
+                        "properties": {
+                            "rgiId": rgi_id,
+                            "displayName": display_name,
+                            "areaInitKm2": round(g_init_area_km2, 4),
+                            "centerLon": center_lon,
+                            "centerLat": center_lat,
+                        },
+                        "geometry": outline_geom_json,
+                    }
+                )
+
+                # Precompute exact warp table ONCE for this glacier
+                warp = _precompute_glacier_warp(
+                    bounds=bounds,
+                    res_m=res_m,
+                    src_crs=src_crs,
+                    init_mask=init_mask,
+                    target_crs=target_crs,
+                    unified_bounds=unified_bounds,
+                    pixel_res=pixel_res,
+                    expected_cols=expected_cols,
+                    expected_rows=expected_rows,
+                    resample_alg=resample_alg,
+                    ct_cache=ct_cache,
+                )
+
+                has_warp = not warp.get("empty", False)
+                if has_warp:
+                    buf_coords.append(warp["flat_tidx"])
+                    total_warped_pixels += int(warp["flat_tidx"].size)
+
+                    # Warp initial elevation safely
+                    elev_valid_flat = (init_mask & np.isfinite(init_s)).ravel()
+                    elev_src_flat = np.where(elev_valid_flat, init_s.ravel(), 0.0).astype(np.float32)
+                    w_elev_f, w_elev_ok = _apply_warp_with_mask(warp, elev_src_flat, elev_valid_flat)
+                    w_elev_i16 = np.full(w_elev_f.shape, NODATA_INT16, dtype=np.int16)
+                    w_elev_i16[w_elev_ok] = np.clip(
+                        np.rint(w_elev_f[w_elev_ok]), INT16_MIN_VALID, INT16_MAX_VALID
+                    ).astype(np.int16)
+                    buf_elev.append(w_elev_i16)
+
+                # Reusable zero-masked flat work buffers for fast warping
+                flat_mask = init_mask.ravel()
+                b1_src = np.zeros(flat_mask.size, dtype=np.float32)
+                b2_src = np.zeros(flat_mask.size, dtype=np.float32)
+                b3_src = np.zeros(flat_mask.size, dtype=np.float32)
+
+                g_annual_points: List[Dict[str, Any]] = []
+                g_mb_values: List[float] = []
+                prev_area_m2 = g_init_area_m2
+
+                for yr in all_years:
+                    h_yr = np.asarray(npz[f"thickness_{yr}"], dtype=np.float64)
+                    a_yr = np.asarray(npz[f"area_{yr}"], dtype=np.float64)
+
+                    h_valid = np.maximum(np.nan_to_num(h_yr[init_mask], nan=0.0), 0.0)
+                    a_valid = np.maximum(np.nan_to_num(a_yr[init_mask], nan=0.0), 0.0)
+                    dh_valid = h_valid - init_h_valid
+
+                    area_end_m2 = float(np.sum(a_valid))
+                    vol_end_m3 = float(np.sum(h_valid * a_valid))
+                    mean_h_m = vol_end_m3 / area_end_m2 if area_end_m2 > 0.0 else 0.0
+                    dh_weighted_sum = float(np.sum(dh_valid * init_a_valid))
+                    mean_dh_m = dh_weighted_sum / g_init_area_m2 if g_init_area_m2 > 0.0 else 0.0
+                    active_cells = int(np.count_nonzero((h_valid > 0.0) & (a_valid > 0.0)))
+
+                    csv_row = annual_csv.get(yr)
+                    if csv_row is not None:
+                        mb_mwe = csv_row["source_mass_balance_mmwe"] / 1000.0
+                        area_start_m2 = csv_row["area_start_m2"]
+                    else:
+                        prev_vol = g_init_vol_m3 if not g_annual_points else g_annual_points[-1]["volumeKm3"] * 1e9
+                        area_start_m2 = prev_area_m2
+                        mb_mwe = (
+                            ((vol_end_m3 - prev_vol) * (ICE_DENSITY_KG_M3 / 1000.0)) / area_start_m2
+                            if area_start_m2 > 0.0
+                            else 0.0
+                        )
+                    prev_area_m2 = area_end_m2
+                    g_mb_values.append(mb_mwe)
+
+                    area_km2 = area_end_m2 / 1e6
+                    vol_km3 = vol_end_m3 / 1e9
+                    mass_gt = vol_km3 * (ICE_DENSITY_KG_M3 / 1000.0)
+                    area_change_km2 = area_km2 - g_init_area_km2
+                    area_change_pct = (area_change_km2 / g_init_area_km2 * 100.0) if g_init_area_km2 > 0 else 0.0
+                    vol_change_pct = ((vol_km3 - g_init_vol_km3) / g_init_vol_km3 * 100.0) if g_init_vol_km3 > 0 else 0.0
+                    h_change_pct = ((mean_h_m - g_init_mean_h) / g_init_mean_h * 100.0) if g_init_mean_h > 0 else 0.0
+
+                    g_annual_points.append(
+                        {
+                            "year": yr,
+                            "areaKm2": round(area_km2, 4),
+                            "volumeKm3": round(vol_km3, 5),
+                            "massGt": round(mass_gt, 5),
+                            "meanThicknessM": round(mean_h_m, 2),
+                            "meanDeltaHM": round(mean_dh_m, 2),
+                            "areaChangeKm2": round(area_change_km2, 4),
+                            "areaChangePct": round(area_change_pct, 2),
+                            "volumeChangePct": round(vol_change_pct, 2),
+                            "thicknessChangePct": round(h_change_pct, 2),
+                            "massBalanceMwe": round(mb_mwe, 4),
+                            "activeCells": active_cells,
+                        }
+                    )
+
+                    acc = basin_annual_acc[yr]
+                    acc["area_end_m2"] += area_end_m2
+                    acc["volume_end_m3"] += vol_end_m3
+                    acc["delta_h_weighted_sum"] += dh_weighted_sum
+                    acc["init_area_weight_sum"] += g_init_area_m2
+                    acc["mb_weighted_sum"] += mb_mwe * area_start_m2
+                    acc["area_start_weight_sum"] += area_start_m2
+                    acc["active_cells"] += active_cells
+
+                    annual_year_rows[yr].append(
+                        [
+                            round(area_km2, 4),
+                            round(area_change_pct, 2),
+                            round(mean_dh_m, 2),
+                            round(mean_h_m, 2),
+                            active_cells,
+                        ]
+                    )
+
+                    if has_warp and yr in frame_year_set:
+                        b1_src[flat_mask] = (h_valid * 10.0).astype(np.float32)
+                        b2_src[flat_mask] = (dh_valid * 10.0).astype(np.float32)
+                        b3_src[flat_mask] = ((a_valid / pixel_area_m2) * 1000.0).astype(np.float32)
+
+                        w_b1 = np.clip(np.rint(_apply_warp_float32(warp, b1_src)), 0, INT16_MAX_VALID).astype(np.int16)
+                        w_b2 = np.clip(
+                            np.rint(_apply_warp_float32(warp, b2_src)), INT16_MIN_VALID, INT16_MAX_VALID
+                        ).astype(np.int16)
+                        w_b3 = np.clip(np.rint(_apply_warp_float32(warp, b3_src)), 0, 1000).astype(np.int16)
+                        packed = np.column_stack((w_b1, w_b2, w_b3))
+                        buf_years[yr].append(packed)
+
+            derived_depletion_year = next(
+                (pt["year"] for pt in g_annual_points if pt["activeCells"] == 0),
+                None,
+            )
+            depletion_year = meta_depletion_year if meta_depletion_year is not None else derived_depletion_year
+
+            g_mean_mb = float(np.mean(g_mb_values)) if g_mb_values else 0.0
+            g_cum_mb = float(np.sum(g_mb_values)) if g_mb_values else 0.0
+            g_initial_obj = {
+                "areaKm2": round(g_init_area_km2, 4),
+                "volumeKm3": round(g_init_vol_km3, 5),
+                "massGt": round(g_init_mass_gt, 5),
+                "meanThicknessM": round(g_init_mean_h, 2),
+            }
+
+            glacier_index_items.append(
+                {
+                    "rgiId": rgi_id,
+                    "displayName": display_name,
+                    "centerLon": center_lon,
+                    "centerLat": center_lat,
+                    "bbox4326": bbox4326,
+                    "bbox3857": bbox3857,
+                    "elevMinM": round(elev_min_m, 1),
+                    "elevMaxM": round(elev_max_m, 1),
+                    "elevMeanM": round(elev_mean_m, 1),
+                    "areaInitKm2": round(g_init_area_km2, 4),
+                    "volumeInitKm3": round(g_init_vol_km3, 5),
+                    "massInitGt": round(g_init_mass_gt, 5),
+                    "meanThicknessInitM": round(g_init_mean_h, 2),
+                    "meanAnnualMassBalanceMwe": round(g_mean_mb, 4),
+                    "cumulativeMassBalanceMwe": round(g_cum_mb, 4),
+                    "depletionYear": depletion_year,
+                }
+            )
+
+            detail_payload = {
+                "rgiId": rgi_id,
+                "displayName": display_name,
+                "centerLon": center_lon,
+                "centerLat": center_lat,
+                "elevMinM": round(elev_min_m, 1),
+                "elevMaxM": round(elev_max_m, 1),
+                "elevMeanM": round(elev_mean_m, 1),
+                "initial": g_initial_obj,
+                "meanAnnualMassBalanceMwe": round(g_mean_mb, 4),
+                "depletionYear": depletion_year,
+                "annual": g_annual_points,
+                "accuracyWindows": accuracy_windows,
+                "calibrationMetrics": calibration_metrics,
+            }
+            write_json_atomic(glacier_stats_dir / f"{rgi_id}.json", detail_payload, compact=True)
+
+            if local_idx % FLUSH_BATCH == 0:
+                flush_buffers()
+
+        flush_buffers()
+
+    return {
+        "worker_id": worker_id,
+        "shard_dir": str(shard_dir),
+        "glacier_count": len(rgi_slice),
+        "warped_pixels": total_warped_pixels,
+        "outline_features": outline_features,
+        "glacier_index_items": glacier_index_items,
+        "annual_year_rows": annual_year_rows,
+        "basin_init_area_m2": basin_init_area_m2,
+        "basin_init_vol_m3": basin_init_vol_m3,
+        "basin_annual_acc": basin_annual_acc,
+    }
+
+
+# ---------------- Phase 2 Parallel COG Assembly & Validation Worker ----------------
+
+def _export_mem_to_cog(
+    mem_ds: gdal.Dataset,
+    dest_cog: Path,
+    expected_bands: int,
+    expected_size: Tuple[int, int],
+    target_crs: str,
+    band_ranges: Sequence[Tuple[float, float]],
+    band_names: Sequence[str],
+    gdal_threads: int,
+) -> Dict[str, Any]:
+    dest_cog.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_cog_str = tempfile.mkstemp(prefix=f".{dest_cog.stem}-", suffix=".cog.tif", dir=str(dest_cog.parent))
+    os.close(fd)
+    tmp_cog = Path(tmp_cog_str)
+    try:
+        opts = list(COG_CREATION_OPTIONS) + [f"NUM_THREADS={max(1, int(gdal_threads))}"]
+        gdal.Translate(
+            str(tmp_cog),
+            mem_ds,
+            format="COG",
+            creationOptions=opts,
+        )
+        report = validate_cog_file(
+            tmp_cog,
+            expected_bands=expected_bands,
+            expected_size=expected_size,
+            target_crs=target_crs,
+            band_ranges=band_ranges,
+            band_names=band_names,
+        )
+        os.replace(str(tmp_cog), str(dest_cog))
+        report["file"] = dest_cog.name
+        return report
+    finally:
+        if tmp_cog.exists():
+            tmp_cog.unlink()
+
+
+def _phase2_elev_export(
+    shard_dirs: Sequence[Path],
+    dest_cog: Path,
+    target_crs: str,
+    unified_bounds: Sequence[float],
+    pixel_res: float,
+    expected_cols: int,
+    expected_rows: int,
+    gdal_threads: int,
+) -> Dict[str, Any]:
+    canvas = np.full(expected_rows * expected_cols, NODATA_INT16, dtype=np.int16)
+    for sdir in shard_dirs:
+        cpath = sdir / "coords.bin"
+        epath = sdir / "elev.bin"
+        if not cpath.is_file() or not epath.is_file():
+            continue
+        coords = np.fromfile(cpath, dtype=np.uint32)
+        vals = np.fromfile(epath, dtype=np.int16)
+        valid = vals != NODATA_INT16
+        if np.any(valid):
+            canvas[coords[valid]] = vals[valid]
+        try:
+            epath.unlink()
+        except OSError:
+            pass
+
+    mem_ds = gdal.GetDriverByName("MEM").Create("", expected_cols, expected_rows, 1, gdal.GDT_Int16)
+    mem_ds.SetGeoTransform((float(unified_bounds[0]), float(pixel_res), 0.0, float(unified_bounds[3]), 0.0, -float(pixel_res)))
+    mem_ds.SetProjection(make_srs(target_crs).ExportToWkt())
+    bd = mem_ds.GetRasterBand(1)
+    bd.SetNoDataValue(NODATA_INT16)
+    bd.SetDescription("elev_init_m")
+    bd.WriteArray(canvas.reshape((expected_rows, expected_cols)))
+    del canvas
+
+    try:
+        return _export_mem_to_cog(
+            mem_ds=mem_ds,
+            dest_cog=dest_cog,
+            expected_bands=1,
+            expected_size=(expected_cols, expected_rows),
+            target_crs=target_crs,
+            band_ranges=[(-500.0, 9000.0)],
+            band_names=["elev_init_m"],
+            gdal_threads=gdal_threads,
+        )
+    finally:
+        mem_ds = None
+
+
+def _phase2_year_worker(args: Dict[str, Any]) -> Dict[str, Any]:
+    yr: int = args["year"]
+    shard_dirs = [Path(p) for p in args["shard_dirs"]]
+    dest_cog = Path(args["dest_cog"])
+    target_crs: str = args["target_crs"]
+    unified_bounds: List[float] = args["unified_bounds"]
+    pixel_res: float = args["pixel_res"]
+    expected_cols: int = args["expected_cols"]
+    expected_rows: int = args["expected_rows"]
+    gdal_threads: int = args["gdal_threads"]
+
+    n_total = expected_rows * expected_cols
+    b1 = np.full(n_total, NODATA_INT16, dtype=np.int16)
+    b2 = np.full(n_total, NODATA_INT16, dtype=np.int16)
+    b3 = np.full(n_total, NODATA_INT16, dtype=np.int16)
+
+    for sdir in shard_dirs:
+        cpath = sdir / "coords.bin"
+        ypath = sdir / f"y{yr}.bin"
+        if not cpath.is_file() or not ypath.is_file():
+            continue
+        coords = np.fromfile(cpath, dtype=np.uint32)
+        vals = np.fromfile(ypath, dtype=np.int16).reshape((-1, 3))
+        b1[coords] = vals[:, 0]
+        b2[coords] = vals[:, 1]
+        b3[coords] = vals[:, 2]
+        # Immediately release this year's temp shard to keep peak disk minimal
+        try:
+            ypath.unlink()
+        except OSError:
+            pass
+
+    # Compute 100% exact histograms directly on occupied pixels (skips 96%+ NoData pixels)
+    occ = b1 != NODATA_INT16
+    frame_hists = [
+        np.bincount(b1[occ].astype(np.int32) + 32768, minlength=65536).astype(np.int64),
+        np.bincount(b2[occ].astype(np.int32) + 32768, minlength=65536).astype(np.int64),
+        np.bincount(b3[occ].astype(np.int32) + 32768, minlength=65536).astype(np.int64),
+    ]
+    del occ
+
+    frame_stats = {
+        "thickness": int16_hist_percentiles(frame_hists[0], 0.1, positive_only_percentiles=True),
+        "deltaH": int16_hist_percentiles(frame_hists[1], 0.1),
+        "coverage": int16_hist_percentiles(frame_hists[2], 0.1),
+    }
+
+    mem_ds = gdal.GetDriverByName("MEM").Create("", expected_cols, expected_rows, 3, gdal.GDT_Int16)
+    mem_ds.SetGeoTransform((float(unified_bounds[0]), float(pixel_res), 0.0, float(unified_bounds[3]), 0.0, -float(pixel_res)))
+    mem_ds.SetProjection(make_srs(target_crs).ExportToWkt())
+
+    band_names = ["thickness_dm", "delta_h_dm", "coverage_permille"]
+    for idx, (arr, bname) in enumerate(((b1, band_names[0]), (b2, band_names[1]), (b3, band_names[2])), start=1):
+        bd = mem_ds.GetRasterBand(idx)
+        bd.SetNoDataValue(NODATA_INT16)
+        bd.SetDescription(bname)
+        bd.WriteArray(arr.reshape((expected_rows, expected_cols)))
+    del b1, b2, b3
+
+    try:
+        report = _export_mem_to_cog(
+            mem_ds=mem_ds,
+            dest_cog=dest_cog,
+            expected_bands=3,
+            expected_size=(expected_cols, expected_rows),
+            target_crs=target_crs,
+            band_ranges=[(0.0, 25000.0), (-25000.0, 25000.0), (0.0, 1000.0)],
+            band_names=band_names,
+            gdal_threads=gdal_threads,
+        )
+    finally:
+        mem_ds = None
+
+    return {
+        "year": yr,
+        "report": report,
+        "frame_hists": frame_hists,
+        "frame_stats": frame_stats,
+    }
+
+
+# ---------------- Main ETL Orchestrator ----------------
 
 def build_public_data(
     input_path: Path,
@@ -910,6 +1479,9 @@ def build_public_data(
     historical_end_year: int = 2019,
     future_step: int = 1,
     clean_output: bool = True,
+    temp_dir: Optional[Path] = None,
+    workers: Optional[int] = None,
+    cog_workers: Optional[int] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     output_dir = output_dir.resolve()
@@ -925,447 +1497,268 @@ def build_public_data(
     for d in (cog_dir, vec_dir, stats_dir, glacier_stats_dir, year_stats_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    with GlacierSource(input_path, scenario=scenario) as source:
-        glacier_ids = source.glacier_ids
-        scenario_label = format_scenario_label(source.selected_scenario)
-        print(
-            f"[ETL] Discovered {len(glacier_ids)} glacier(s) in {input_path} "
-            f"(scenario={scenario_label or 'Historical'})"
-        )
+    # Always keep temp workspace on target drive (never C:\Users\...\Temp!) and delete 100% on exit
+    if temp_dir is not None:
+        tmp_parent = temp_dir.resolve()
+        tmp_parent.mkdir(parents=True, exist_ok=True)
+    else:
+        tmp_parent = output_dir
+    tmp_root = Path(tempfile.mkdtemp(prefix=".etl_tmp_", dir=str(tmp_parent)))
 
-        all_years: Optional[List[int]] = None
-        frame_years: Optional[List[int]] = None
-        source_crs_set: set[str] = set()
-        target_bboxes: List[List[float]] = []
+    try:
+        # ---------------- Phase 0: Fast Read-Only Metadata & Bounds Pre-Scan ----------------
+        with GlacierSource(input_path, scenario=scenario) as source:
+            glacier_ids = source.glacier_ids
+            scenario_label = format_scenario_label(source.selected_scenario)
+            print(
+                f"[ETL] Discovered {len(glacier_ids)} glacier(s) in {input_path} "
+                f"(scenario={scenario_label or 'Historical'})",
+                flush=True,
+            )
 
-        # 2000 initial outline GeoJSON feature list (loaded once at startup)
-        outline_features: List[Dict[str, Any]] = []
-        # Compact per-year columnar rows indexed identically to glacier_index_items:
-        # [areaKm2, areaChangePct, meanDeltaHM, meanThicknessM, activeCells]
-        annual_year_rows: Dict[int, List[List[Any]]] = defaultdict(list)
+            source_crs_set: set[str] = set()
+            target_bboxes: List[List[float]] = []
 
-        # Basin-level exact UTM accumulators
-        basin_init_area_m2 = 0.0
-        basin_init_vol_m3 = 0.0
-        basin_annual_acc: Dict[int, Dict[str, float]] = {}
-
-        glacier_index_items: List[Dict[str, Any]] = []
-        glacier_detail_payloads: Dict[str, Dict[str, Any]] = {}
-
-        with tempfile.TemporaryDirectory(prefix="glacier_etl_") as tmp_root_str:
-            tmp_root = Path(tmp_root_str)
-            elev_tifs_by_crs: Dict[str, List[Path]] = defaultdict(list)
-            frame_tifs_by_year_crs: Dict[int, Dict[str, List[Path]]] = defaultdict(lambda: defaultdict(list))
-
-            # ---------------- Phase 1: Per-glacier streaming pass ----------------
-            for idx, rgi_id in enumerate(glacier_ids, start=1):
+            for rgi_id in glacier_ids:
                 meta_rel = source.deltah_path(rgi_id, "elevation_band/run_metadata.json")
                 if not source.exists(rgi_id, meta_rel):
                     meta_rel = "deltah/elevation_band/run_metadata.json"
                 run_meta = source.read_json(rgi_id, meta_rel)
-                raster_meta = run_meta["thickness_extraction"]["raster"]
-                src_crs = str(raster_meta["crs"])
-                res_m = [float(raster_meta["resolution_m"][0]), float(raster_meta["resolution_m"][1])]
-                bounds = [float(v) for v in raster_meta["bounds"]]
-                expected_shape = tuple(int(v) for v in raster_meta["shape"])
-                pixel_area_m2 = res_m[0] * res_m[1]
-                display_name = str(run_meta.get("display_name") or rgi_id)
-
-                meta_depletion_raw = (run_meta.get("summary") or {}).get("depletion_year")
-                meta_depletion_year = int(meta_depletion_raw) if meta_depletion_raw is not None else None
-
+                rm = run_meta["thickness_extraction"]["raster"]
+                src_crs = str(rm["crs"])
+                bounds = [float(v) for v in rm["bounds"]]
                 source_crs_set.add(src_crs)
                 target_bboxes.append(transform_bounds(bounds, src_crs, target_crs))
 
-                annual_csv = parse_annual_csv(source, rgi_id)
-                accuracy_windows = parse_accuracy_windows(source, rgi_id)
-                calibration_metrics = parse_calibration_metrics(source, rgi_id)
+            # Inspect first glacier NPZ to establish canonical year sequence
+            first_rgi = glacier_ids[0]
+            first_npz_rel = source.deltah_path(first_rgi, "raster/pixel_delta_h_states.npz")
+            local_first = source.file_path_if_local(first_rgi, first_npz_rel)
+            first_ctx = (
+                np.load(local_first)
+                if local_first is not None
+                else np.load(io.BytesIO(source.read_bytes(first_rgi, first_npz_rel)))
+            )
+            with first_ctx as npz0:
+                all_years = extract_years_from_npz(npz0.files)
+            if not all_years:
+                raise RuntimeError(f"{first_rgi}: no thickness_YYYY arrays found in NPZ")
 
-                # Load NPZ from bytes (ZIP) or file path (dir)
-                npz_rel = source.deltah_path(rgi_id, "raster/pixel_delta_h_states.npz")
-                local_npz = source.file_path_if_local(rgi_id, npz_rel)
-                npz_ctx = np.load(local_npz) if local_npz is not None else np.load(io.BytesIO(source.read_bytes(rgi_id, npz_rel)))
-                with npz_ctx as npz:
-                    years = extract_years_from_npz(npz.files)
-                    if not years:
-                        raise RuntimeError(f"{rgi_id}: no thickness_YYYY arrays found in NPZ")
-                    if all_years is None:
-                        all_years = years
-                        step = max(1, int(future_step))
-                        frame_years = [
-                            yr
-                            for yr in all_years
-                            if yr <= historical_end_year
-                            or (yr - (historical_end_year + 1)) % step == 0
-                            or yr == all_years[-1]
-                        ]
-                        for yr in all_years:
-                            basin_annual_acc[yr] = {
-                                "area_end_m2": 0.0,
-                                "volume_end_m3": 0.0,
-                                "delta_h_weighted_sum": 0.0,
-                                "init_area_weight_sum": 0.0,
-                                "mb_weighted_sum": 0.0,
-                                "area_start_weight_sum": 0.0,
-                                "active_cells": 0.0,
-                            }
-                    elif years != all_years:
-                        raise RuntimeError(f"{rgi_id}: year sequence {years} != {all_years}")
+        step = max(1, int(future_step))
+        frame_years = [
+            yr
+            for yr in all_years
+            if yr <= historical_end_year
+            or (yr - (historical_end_year + 1)) % step == 0
+            or yr == all_years[-1]
+        ]
 
-                    frame_year_set = set(frame_years or all_years)
+        raw_xmin = min(b[0] for b in target_bboxes)
+        raw_ymin = min(b[1] for b in target_bboxes)
+        raw_xmax = max(b[2] for b in target_bboxes)
+        raw_ymax = max(b[3] for b in target_bboxes)
 
-                    init_h = np.asarray(npz["initial_thickness_m"], dtype=np.float64)
-                    init_a = np.asarray(npz["initial_area_m2"], dtype=np.float64)
-                    init_s = np.asarray(npz["initial_surface_elevation_m"], dtype=np.float64)
+        unified_bounds = [
+            math.floor(raw_xmin / pixel_res) * pixel_res,
+            math.floor(raw_ymin / pixel_res) * pixel_res,
+            math.ceil(raw_xmax / pixel_res) * pixel_res,
+            math.ceil(raw_ymax / pixel_res) * pixel_res,
+        ]
+        expected_cols = int(round((unified_bounds[2] - unified_bounds[0]) / pixel_res))
+        expected_rows = int(round((unified_bounds[3] - unified_bounds[1]) / pixel_res))
+        if expected_cols * expected_rows >= 2**32:
+            raise RuntimeError(f"Unified grid {expected_cols}x{expected_rows} exceeds uint32 flat index limit")
 
-                    if init_h.shape != expected_shape:
-                        raise RuntimeError(f"{rgi_id}: NPZ shape {init_h.shape} != run_metadata shape {expected_shape}")
+        basin_extent_3857 = [round(v, 2) for v in transform_bounds(unified_bounds, target_crs, "EPSG:3857")]
+        basin_extent_4326 = [round(v, 6) for v in transform_bounds(unified_bounds, target_crs, "EPSG:4326")]
 
-                    init_mask = np.isfinite(init_h) & (init_h > 0.0)
-                    if not np.any(init_mask):
-                        raise RuntimeError(f"{rgi_id}: zero valid initial glacier pixels")
+        cpu_cnt = os.cpu_count() or 4
+        p1_workers = workers if workers is not None else min(12, max(1, cpu_cnt // 2))
+        p1_workers = max(1, min(p1_workers, len(glacier_ids)))
+        p2_workers = cog_workers if cog_workers is not None else min(6, max(1, cpu_cnt // 4))
+        p2_workers = max(1, min(p2_workers, len(frame_years)))
+        gdal_threads = max(1, min(4, cpu_cnt // max(1, p2_workers)))
 
-                    init_h_valid = init_h[init_mask]
-                    init_a_valid = np.nan_to_num(init_a[init_mask], nan=pixel_area_m2)
-                    init_s_valid = init_s[init_mask]
-                    finite_s = init_s_valid[np.isfinite(init_s_valid)]
+        print(
+            f"[ETL] Unified {target_crs} grid @ {pixel_res}m: {expected_cols} x {expected_rows} px "
+            f"| Years: {all_years[0]}-{all_years[-1]} ({len(frame_years)} COG frames) "
+            f"| Workers: P1={p1_workers}, P2={p2_workers}x{gdal_threads}T "
+            f"| Temp: {tmp_root}",
+            flush=True,
+        )
 
-                    elev_min_m = float(np.min(finite_s))
-                    elev_max_m = float(np.max(finite_s))
-                    elev_mean_m = float(np.mean(finite_s))
-
-                    g_init_area_m2 = float(np.sum(init_a_valid))
-                    g_init_vol_m3 = float(np.sum(init_h_valid * init_a_valid))
-                    g_init_area_km2 = g_init_area_m2 / 1e6
-                    g_init_vol_km3 = g_init_vol_m3 / 1e9
-                    g_init_mass_gt = g_init_vol_km3 * (ICE_DENSITY_KG_M3 / 1000.0)
-                    g_init_mean_h = g_init_vol_m3 / g_init_area_m2 if g_init_area_m2 > 0 else 0.0
-
-                    basin_init_area_m2 += g_init_area_m2
-                    basin_init_vol_m3 += g_init_vol_m3
-
-                    # Write glacier initial surface elevation temp GeoTIFF
-                    rows, cols = init_h.shape
-                    elev_arr = np.full((rows, cols), NODATA_INT16, dtype=np.int16)
-                    elev_valid_mask = init_mask & np.isfinite(init_s)
-                    elev_arr[elev_valid_mask] = np.clip(
-                        np.rint(init_s[elev_valid_mask]), INT16_MIN_VALID, INT16_MAX_VALID
-                    ).astype(np.int16)
-
-                    safe_crs = re.sub(r"[^A-Za-z0-9_-]+", "_", src_crs)
-                    elev_tif = tmp_root / "elev" / safe_crs / f"{rgi_id}.tif"
-                    write_temp_geotiff(elev_tif, [elev_arr], ["elev_init_m"], bounds, res_m, src_crs)
-                    elev_tifs_by_crs[src_crs].append(elev_tif)
-
-                    # Dissolve initial outline from GPKG (check scenario deltah first, then root deltah, then raster mask)
-                    gpkg_rel = source.deltah_path(rgi_id, "elevation_band/initial_units.gpkg")
-                    if not source.exists(rgi_id, gpkg_rel):
-                        gpkg_rel = "deltah/elevation_band/initial_units.gpkg"
-                    outline_geom = dissolve_gpkg_outline(source, rgi_id, gpkg_rel, simplify_tol_deg)
-                    if outline_geom is None:
-                        outline_geom = polygonize_active_mask(init_mask, bounds, res_m, src_crs, simplify_tol_deg)
-                    if outline_geom is None:
-                        raise RuntimeError(f"{rgi_id}: unable to construct 2000 initial outline geometry")
-
-                    env4326 = outline_geom.GetEnvelope()  # (minx, maxx, miny, maxy)
-                    bbox4326 = [
-                        round(float(env4326[0]), 6),
-                        round(float(env4326[2]), 6),
-                        round(float(env4326[1]), 6),
-                        round(float(env4326[3]), 6),
-                    ]
-                    bbox3857_raw = transform_bounds(bbox4326, "EPSG:4326", "EPSG:3857")
-                    bbox3857 = [round(v, 2) for v in bbox3857_raw]
-                    centroid = outline_geom.Centroid()
-                    center_lon = round(float(centroid.GetX()), 6)
-                    center_lat = round(float(centroid.GetY()), 6)
-
-                    outline_geom_json = round_coords(json.loads(outline_geom.ExportToJson()), 6)
-                    outline_features.append(
-                        {
-                            "type": "Feature",
-                            "properties": {
-                                "rgiId": rgi_id,
-                                "displayName": display_name,
-                                "areaInitKm2": round(g_init_area_km2, 4),
-                                "centerLon": center_lon,
-                                "centerLat": center_lat,
-                            },
-                            "geometry": outline_geom_json,
-                        }
-                    )
-
-                    # Per-year processing for this glacier
-                    g_annual_points: List[Dict[str, Any]] = []
-                    g_mb_values: List[float] = []
-                    prev_area_m2 = g_init_area_m2
-
-                    for yr in all_years:
-                        h_yr = np.asarray(npz[f"thickness_{yr}"], dtype=np.float64)
-                        a_yr = np.asarray(npz[f"area_{yr}"], dtype=np.float64)
-
-                        h_valid = np.nan_to_num(h_yr[init_mask], nan=0.0)
-                        h_valid = np.maximum(h_valid, 0.0)
-                        a_valid = np.nan_to_num(a_yr[init_mask], nan=0.0)
-                        a_valid = np.maximum(a_valid, 0.0)
-                        dh_valid = h_valid - init_h_valid
-
-                        area_end_m2 = float(np.sum(a_valid))
-                        vol_end_m3 = float(np.sum(h_valid * a_valid))
-                        mean_h_m = vol_end_m3 / area_end_m2 if area_end_m2 > 0.0 else 0.0
-                        # Area-weighted mean deltaH over initial active cells
-                        dh_weighted_sum = float(np.sum(dh_valid * init_a_valid))
-                        mean_dh_m = dh_weighted_sum / g_init_area_m2 if g_init_area_m2 > 0.0 else 0.0
-                        active_mask_yr = init_mask & np.isfinite(h_yr) & (h_yr > 0.0) & np.isfinite(a_yr) & (a_yr > 0.0)
-                        active_cells = int(np.sum(active_mask_yr))
-
-                        csv_row = annual_csv.get(yr)
-                        if csv_row is not None:
-                            mb_mwe = csv_row["source_mass_balance_mmwe"] / 1000.0
-                            area_start_m2 = csv_row["area_start_m2"]
-                        else:
-                            # Fallback derived strictly from volume change
-                            prev_vol = g_init_vol_m3 if not g_annual_points else g_annual_points[-1]["volumeKm3"] * 1e9
-                            area_start_m2 = prev_area_m2
-                            mb_mwe = (
-                                ((vol_end_m3 - prev_vol) * (ICE_DENSITY_KG_M3 / 1000.0)) / area_start_m2
-                                if area_start_m2 > 0.0
-                                else 0.0
-                            )
-                        prev_area_m2 = area_end_m2
-                        g_mb_values.append(mb_mwe)
-
-                        area_km2 = area_end_m2 / 1e6
-                        vol_km3 = vol_end_m3 / 1e9
-                        mass_gt = vol_km3 * (ICE_DENSITY_KG_M3 / 1000.0)
-                        area_change_km2 = area_km2 - g_init_area_km2
-                        area_change_pct = (area_change_km2 / g_init_area_km2 * 100.0) if g_init_area_km2 > 0 else 0.0
-                        vol_change_pct = ((vol_km3 - g_init_vol_km3) / g_init_vol_km3 * 100.0) if g_init_vol_km3 > 0 else 0.0
-                        h_change_pct = ((mean_h_m - g_init_mean_h) / g_init_mean_h * 100.0) if g_init_mean_h > 0 else 0.0
-
-                        g_annual_points.append(
-                            {
-                                "year": yr,
-                                "areaKm2": round(area_km2, 4),
-                                "volumeKm3": round(vol_km3, 5),
-                                "massGt": round(mass_gt, 5),
-                                "meanThicknessM": round(mean_h_m, 2),
-                                "meanDeltaHM": round(mean_dh_m, 2),
-                                "areaChangeKm2": round(area_change_km2, 4),
-                                "areaChangePct": round(area_change_pct, 2),
-                                "volumeChangePct": round(vol_change_pct, 2),
-                                "thicknessChangePct": round(h_change_pct, 2),
-                                "massBalanceMwe": round(mb_mwe, 4),
-                                "activeCells": active_cells,
-                            }
-                        )
-
-                        # Accumulate exact basin sums
-                        acc = basin_annual_acc[yr]
-                        acc["area_end_m2"] += area_end_m2
-                        acc["volume_end_m3"] += vol_end_m3
-                        acc["delta_h_weighted_sum"] += dh_weighted_sum
-                        acc["init_area_weight_sum"] += g_init_area_m2
-                        acc["mb_weighted_sum"] += mb_mwe * area_start_m2
-                        acc["area_start_weight_sum"] += area_start_m2
-                        acc["active_cells"] += active_cells
-
-                        annual_year_rows[yr].append(
-                            [
-                                round(area_km2, 4),
-                                round(area_change_pct, 2),
-                                round(mean_dh_m, 2),
-                                round(mean_h_m, 2),
-                                active_cells,
-                            ]
-                        )
-
-                        if yr in frame_year_set:
-                            # Build 3-band Int16 scaled glacier raster for year `yr`
-                            # Note: current-year extent is rendered directly from Band 1 > 0 in WebGL,
-                            # eliminating per-frame GeoJSON polygonization & multi-MB vector downloads.
-                            b1 = np.full((rows, cols), NODATA_INT16, dtype=np.int16)
-                            b2 = np.full((rows, cols), NODATA_INT16, dtype=np.int16)
-                            b3 = np.full((rows, cols), NODATA_INT16, dtype=np.int16)
-
-                            b1[init_mask] = np.clip(np.rint(h_valid * 10.0), 0, INT16_MAX_VALID).astype(np.int16)
-                            b2[init_mask] = np.clip(
-                                np.rint(dh_valid * 10.0), INT16_MIN_VALID, INT16_MAX_VALID
-                            ).astype(np.int16)
-                            b3[init_mask] = np.clip(
-                                np.rint((a_valid / pixel_area_m2) * 1000.0), 0, 1000
-                            ).astype(np.int16)
-
-                            frame_tif = tmp_root / "frames" / str(yr) / safe_crs / f"{rgi_id}.tif"
-                            write_temp_geotiff(
-                                frame_tif,
-                                [b1, b2, b3],
-                                ["thickness_dm", "delta_h_dm", "coverage_permille"],
-                                bounds,
-                                res_m,
-                                src_crs,
-                            )
-                            frame_tifs_by_year_crs[yr][src_crs].append(frame_tif)
-
-                derived_depletion_year = next(
-                    (pt["year"] for pt in g_annual_points if pt["activeCells"] == 0),
-                    None,
-                )
-                depletion_year = meta_depletion_year if meta_depletion_year is not None else derived_depletion_year
-
-                g_mean_mb = float(np.mean(g_mb_values)) if g_mb_values else 0.0
-                g_cum_mb = float(np.sum(g_mb_values)) if g_mb_values else 0.0
-                g_initial_obj = {
-                    "areaKm2": round(g_init_area_km2, 4),
-                    "volumeKm3": round(g_init_vol_km3, 5),
-                    "massGt": round(g_init_mass_gt, 5),
-                    "meanThicknessM": round(g_init_mean_h, 2),
+        # ---------------- Phase 1: Parallel Per-Glacier Stats, Outlines & Sparse Warp ----------------
+        t_p1 = time.perf_counter()
+        # Split glacier_ids into p1_workers contiguous sorted slices to preserve exact deterministic order
+        chunk_size = math.ceil(len(glacier_ids) / p1_workers)
+        worker_jobs: List[Dict[str, Any]] = []
+        for wid in range(p1_workers):
+            sl = glacier_ids[wid * chunk_size : (wid + 1) * chunk_size]
+            if not sl:
+                continue
+            worker_jobs.append(
+                {
+                    "worker_id": wid,
+                    "input_path": str(input_path.resolve()),
+                    "scenario": scenario,
+                    "rgi_slice": sl,
+                    "all_years": all_years,
+                    "frame_years": frame_years,
+                    "target_crs": target_crs,
+                    "unified_bounds": unified_bounds,
+                    "pixel_res": pixel_res,
+                    "expected_cols": expected_cols,
+                    "expected_rows": expected_rows,
+                    "resample_alg": resample_alg,
+                    "simplify_tol_deg": simplify_tol_deg,
+                    "shard_dir": str(tmp_root / f"w{wid:02d}"),
+                    "glacier_stats_dir": str(glacier_stats_dir),
                 }
-
-                # Slim glacier index item (no nested 100-year annual[] array; keeps 2,000-glacier
-                # basin_summary.json under ~1 MB instead of 53+ MB!)
-                glacier_index_items.append(
-                    {
-                        "rgiId": rgi_id,
-                        "displayName": display_name,
-                        "centerLon": center_lon,
-                        "centerLat": center_lat,
-                        "bbox4326": bbox4326,
-                        "bbox3857": bbox3857,
-                        "elevMinM": round(elev_min_m, 1),
-                        "elevMaxM": round(elev_max_m, 1),
-                        "elevMeanM": round(elev_mean_m, 1),
-                        "areaInitKm2": round(g_init_area_km2, 4),
-                        "volumeInitKm3": round(g_init_vol_km3, 5),
-                        "massInitGt": round(g_init_mass_gt, 5),
-                        "meanThicknessInitM": round(g_init_mean_h, 2),
-                        "meanAnnualMassBalanceMwe": round(g_mean_mb, 4),
-                        "cumulativeMassBalanceMwe": round(g_cum_mb, 4),
-                        "depletionYear": depletion_year,
-                    }
-                )
-
-                glacier_detail_payloads[rgi_id] = {
-                    "rgiId": rgi_id,
-                    "displayName": display_name,
-                    "centerLon": center_lon,
-                    "centerLat": center_lat,
-                    "elevMinM": round(elev_min_m, 1),
-                    "elevMaxM": round(elev_max_m, 1),
-                    "elevMeanM": round(elev_mean_m, 1),
-                    "initial": g_initial_obj,
-                    "meanAnnualMassBalanceMwe": round(g_mean_mb, 4),
-                    "depletionYear": depletion_year,
-                    "annual": g_annual_points,
-                    "accuracyWindows": accuracy_windows,
-                    "calibrationMetrics": calibration_metrics,
-                }
-
-                dep_note = f", depleted={depletion_year}" if depletion_year else ""
-                print(
-                    f"[ETL] ({idx}/{len(glacier_ids)}) Processed {rgi_id} "
-                    f"(init area {g_init_area_km2:.2f} km2, CRS {src_crs}{dep_note})"
-                )
-
-            assert all_years is not None
-            assert frame_years is not None
-
-            # ---------------- Phase 2: Unified Grid + COG Export & Validation ----------------
-            raw_xmin = min(b[0] for b in target_bboxes)
-            raw_ymin = min(b[1] for b in target_bboxes)
-            raw_xmax = max(b[2] for b in target_bboxes)
-            raw_ymax = max(b[3] for b in target_bboxes)
-
-            # Snap outward to exact pixel_res grid so all frames & elev COG share identical pixel alignment
-            unified_bounds = [
-                math.floor(raw_xmin / pixel_res) * pixel_res,
-                math.floor(raw_ymin / pixel_res) * pixel_res,
-                math.ceil(raw_xmax / pixel_res) * pixel_res,
-                math.ceil(raw_ymax / pixel_res) * pixel_res,
-            ]
-            basin_extent_3857 = [
-                round(v, 2) for v in transform_bounds(unified_bounds, target_crs, "EPSG:3857")
-            ]
-            basin_extent_4326 = [
-                round(v, 6) for v in transform_bounds(unified_bounds, target_crs, "EPSG:4326")
-            ]
-
-            print(
-                f"[ETL] Unified {target_crs} grid @ {pixel_res}m: "
-                f"{int(round((unified_bounds[2] - unified_bounds[0]) / pixel_res))} x "
-                f"{int(round((unified_bounds[3] - unified_bounds[1]) / pixel_res))} px"
             )
 
-            cog_reports: List[Dict[str, Any]] = []
-
-            # Export initial surface elevation COG
-            elev_work = tmp_root / "work_elev"
-            elev_work.mkdir(parents=True, exist_ok=True)
-            elev_cog_path = cog_dir / "basin_elev_init.cog.tif"
-            elev_report = warp_and_export_cog(
-                crs_to_tifs=elev_tifs_by_crs,
-                dest_cog=elev_cog_path,
-                work_dir=elev_work,
-                target_crs=target_crs,
-                unified_bounds=unified_bounds,
-                pixel_res=pixel_res,
-                resample_alg=resample_alg,
-                band_names=["elev_init_m"],
-                band_ranges=[(-500.0, 9000.0)],
-            )
-            cog_reports.append(elev_report)
-            print(
-                f"[COG] basin_elev_init.cog.tif OK ({elev_report['bytes'] / 1024:.1f} KB, "
-                f"elev [{elev_report['bands'][0]['min']}, {elev_report['bands'][0]['max']}] m, "
-                f"overviews={elev_report['bands'][0]['overviews']})"
-            )
-
-            # Export annual 3-band Int16 COGs and compute exact pooled + per-frame stats
-            global_hists = [np.zeros(65536, dtype=np.int64) for _ in range(3)]
-            manifest_frames: List[Dict[str, Any]] = []
-
-            for f_idx, yr in enumerate(frame_years, start=1):
-                yr_work = tmp_root / f"work_{yr}"
-                yr_work.mkdir(parents=True, exist_ok=True)
-                frame_cog_path = cog_dir / f"basin_{yr}.cog.tif"
-                report = warp_and_export_cog(
-                    crs_to_tifs=frame_tifs_by_year_crs[yr],
-                    dest_cog=frame_cog_path,
-                    work_dir=yr_work,
-                    target_crs=target_crs,
-                    unified_bounds=unified_bounds,
-                    pixel_res=pixel_res,
-                    resample_alg=resample_alg,
-                    band_names=["thickness_dm", "delta_h_dm", "coverage_permille"],
-                    band_ranges=[(0.0, 20000.0), (-10000.0, 10000.0), (0.0, 1000.0)],
-                )
-                cog_reports.append(report)
-
-                frame_hists = accumulate_cog_band_hists(frame_cog_path, 3)
-                for b_idx in range(3):
-                    global_hists[b_idx] += frame_hists[b_idx]
-
-                frame_stats = {
-                    "thickness": int16_hist_percentiles(frame_hists[0], 0.1, positive_only_percentiles=True),
-                    "deltaH": int16_hist_percentiles(frame_hists[1], 0.1),
-                    "coverage": int16_hist_percentiles(frame_hists[2], 0.1),
-                }
-                manifest_frames.append(
-                    {
-                        "year": yr,
-                        "cogUrl": f"/data/cog/basin_{yr}.cog.tif",
-                        "yearStatsUrl": f"/data/stats/years/{yr}.json",
-                        "stats": frame_stats,
-                    }
-                )
-                if f_idx <= 3 or f_idx == len(frame_years) or yr % 10 == 0 or yr == historical_end_year:
+        p1_results_by_wid: Dict[int, Dict[str, Any]] = {}
+        if len(worker_jobs) == 1 or len(glacier_ids) <= 8:
+            for job in worker_jobs:
+                res = _phase1_worker(job)
+                p1_results_by_wid[res["worker_id"]] = res
+        else:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=len(worker_jobs)) as pool:
+                futs = {pool.submit(_phase1_worker, job): job["worker_id"] for job in worker_jobs}
+                done_glaciers = 0
+                for fut in concurrent.futures.as_completed(futs):
+                    res = fut.result()
+                    p1_results_by_wid[res["worker_id"]] = res
+                    done_glaciers += res["glacier_count"]
                     print(
-                        f"[COG] ({f_idx}/{len(frame_years)}) basin_{yr}.cog.tif OK "
-                        f"({report['bytes'] / 1024:.1f} KB, "
-                        f"H=[{frame_stats['thickness']['min']}, {frame_stats['thickness']['max']}]m, "
-                        f"dH=[{frame_stats['deltaH']['min']}, {frame_stats['deltaH']['max']}]m, "
-                        f"ovs={report['bands'][0]['overviews']})"
+                        f"[ETL][Phase1] Shard w{res['worker_id']:02d} done "
+                        f"({done_glaciers}/{len(glacier_ids)} glaciers, "
+                        f"{res['warped_pixels']:,} warped px)",
+                        flush=True,
                     )
+
+        # Merge Phase 1 results strictly in sorted worker_id (= sorted glacier_ids) order
+        outline_features: List[Dict[str, Any]] = []
+        glacier_index_items: List[Dict[str, Any]] = []
+        annual_year_rows: Dict[int, List[List[Any]]] = {yr: [] for yr in all_years}
+        basin_init_area_m2 = 0.0
+        basin_init_vol_m3 = 0.0
+        basin_annual_acc: Dict[int, Dict[str, float]] = {
+            yr: {
+                "area_end_m2": 0.0,
+                "volume_end_m3": 0.0,
+                "delta_h_weighted_sum": 0.0,
+                "init_area_weight_sum": 0.0,
+                "mb_weighted_sum": 0.0,
+                "area_start_weight_sum": 0.0,
+                "active_cells": 0.0,
+            }
+            for yr in all_years
+        }
+        shard_dirs: List[Path] = []
+        total_warped_px = 0
+
+        for wid in sorted(p1_results_by_wid.keys()):
+            res = p1_results_by_wid[wid]
+            shard_dirs.append(Path(res["shard_dir"]))
+            total_warped_px += int(res["warped_pixels"])
+            outline_features.extend(res["outline_features"])
+            glacier_index_items.extend(res["glacier_index_items"])
+            basin_init_area_m2 += float(res["basin_init_area_m2"])
+            basin_init_vol_m3 += float(res["basin_init_vol_m3"])
+            for yr in all_years:
+                annual_year_rows[yr].extend(res["annual_year_rows"][yr])
+                dst_acc = basin_annual_acc[yr]
+                src_acc = res["basin_annual_acc"][yr]
+                for k in dst_acc:
+                    dst_acc[k] += src_acc[k]
+
+        print(
+            f"[ETL][Phase1] Completed {len(glacier_ids)} glaciers in {time.perf_counter() - t_p1:.1f}s "
+            f"(total warped pixels/frame: {total_warped_px:,})",
+            flush=True,
+        )
+
+        # ---------------- Phase 2: Parallel COG Assembly, Export & Strict Validation ----------------
+        t_p2 = time.perf_counter()
+        cog_reports: List[Dict[str, Any]] = []
+
+        elev_cog_path = cog_dir / "basin_elev_init.cog.tif"
+        elev_report = _phase2_elev_export(
+            shard_dirs=shard_dirs,
+            dest_cog=elev_cog_path,
+            target_crs=target_crs,
+            unified_bounds=unified_bounds,
+            pixel_res=pixel_res,
+            expected_cols=expected_cols,
+            expected_rows=expected_rows,
+            gdal_threads=min(8, cpu_cnt),
+        )
+        cog_reports.append(elev_report)
+        print(
+            f"[COG] basin_elev_init.cog.tif OK ({elev_report['bytes'] / 1024:.1f} KB, "
+            f"elev [{elev_report['bands'][0]['min']}, {elev_report['bands'][0]['max']}] m, "
+            f"ovs={elev_report['bands'][0]['overviews']})",
+            flush=True,
+        )
+
+        year_jobs = [
+            {
+                "year": yr,
+                "shard_dirs": [str(p) for p in shard_dirs],
+                "dest_cog": str(cog_dir / f"basin_{yr}.cog.tif"),
+                "target_crs": target_crs,
+                "unified_bounds": unified_bounds,
+                "pixel_res": pixel_res,
+                "expected_cols": expected_cols,
+                "expected_rows": expected_rows,
+                "gdal_threads": gdal_threads,
+            }
+            for yr in frame_years
+        ]
+
+        year_results: Dict[int, Dict[str, Any]] = {}
+        if p2_workers == 1 or len(year_jobs) <= 2:
+            for job in year_jobs:
+                res = _phase2_year_worker(job)
+                year_results[res["year"]] = res
+        else:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=p2_workers) as pool:
+                futs = {pool.submit(_phase2_year_worker, job): job["year"] for job in year_jobs}
+                completed = 0
+                for fut in concurrent.futures.as_completed(futs):
+                    res = fut.result()
+                    yr = res["year"]
+                    year_results[yr] = res
+                    completed += 1
+                    if completed <= 3 or completed == len(year_jobs) or completed % 10 == 0 or yr == historical_end_year:
+                        rep = res["report"]
+                        fs = res["frame_stats"]
+                        print(
+                            f"[COG] ({completed}/{len(year_jobs)}) basin_{yr}.cog.tif OK "
+                            f"({rep['bytes'] / (1024 * 1024):.2f} MB, "
+                            f"H=[{fs['thickness']['min']}, {fs['thickness']['max']}]m, "
+                            f"dH=[{fs['deltaH']['min']}, {fs['deltaH']['max']}]m, "
+                            f"ovs={rep['bands'][0]['overviews']})",
+                            flush=True,
+                        )
+
+        global_hists = [np.zeros(65536, dtype=np.int64) for _ in range(3)]
+        manifest_frames: List[Dict[str, Any]] = []
+        for yr in frame_years:
+            res = year_results[yr]
+            cog_reports.append(res["report"])
+            for b_idx in range(3):
+                global_hists[b_idx] += res["frame_hists"][b_idx]
+            manifest_frames.append(
+                {
+                    "year": yr,
+                    "cogUrl": f"/data/cog/basin_{yr}.cog.tif",
+                    "yearStatsUrl": f"/data/stats/years/{yr}.json",
+                    "stats": res["frame_stats"],
+                }
+            )
+
+        print(f"[ETL][Phase2] Exported & validated {len(cog_reports)} COGs in {time.perf_counter() - t_p2:.1f}s", flush=True)
 
         # ---------------- Phase 3: Write Vectors, Slim Stats, Year Slices & Manifest ----------------
         write_json_atomic(
@@ -1383,9 +1776,6 @@ def build_public_data(
                 },
                 compact=True,
             )
-
-        for rgi_id, detail in glacier_detail_payloads.items():
-            write_json_atomic(glacier_stats_dir / f"{rgi_id}.json", detail, compact=True)
 
         basin_init_area_km2 = basin_init_area_m2 / 1e6
         basin_init_vol_km3 = basin_init_vol_m3 / 1e9
@@ -1509,10 +1899,21 @@ def build_public_data(
             "frames": manifest_frames,
         }
         write_json_atomic(output_dir / "manifest.json", manifest, compact=True)
+    finally:
+        if tmp_root.exists():
+            shutil.rmtree(tmp_root, ignore_errors=True)
+            if tmp_root.exists():
+                print(f"[ETL][WARN] Temporary directory still exists: {tmp_root}", flush=True)
+            else:
+                print(f"[ETL] Cleaned temporary workspace ({tmp_root.name}): 0 bytes retained.", flush=True)
 
     elapsed = time.perf_counter() - t0
     total_bytes = sum(p.stat().st_size for p in output_dir.rglob("*") if p.is_file())
-    print(f"[ETL] Completed in {elapsed:.1f}s. Total public/data size: {total_bytes / (1024 * 1024):.2f} MB")
+    print(
+        f"[ETL] Completed in {elapsed:.1f}s. Final output size ({output_dir}): "
+        f"{total_bytes / (1024 * 1024):.2f} MB ({total_bytes / (1024**3):.2f} GB)",
+        flush=True,
+    )
     return {
         "elapsedSec": round(elapsed, 2),
         "glacierCount": len(glacier_ids),
@@ -1536,19 +1937,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--input",
         type=Path,
         default=default_input,
-        help="Read-only source ZIP archive or unpacked directory of glacier folders (default: d:\\a_lp\\冰川\\glaciers.zip)",
+        help="Read-only source ZIP archive or unpacked directory of glacier folders",
     )
     parser.add_argument(
         "--output",
         type=Path,
         default=default_output,
-        help="Destination directory for generated static data (default: <repo>/public/data)",
+        help="Destination directory for generated static data",
+    )
+    parser.add_argument(
+        "--temp-dir",
+        type=Path,
+        default=None,
+        help="Parent directory for temporary ETL shards (default: <output>, never C: Temp)",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Parallel worker count for Phase 1 glacier processing",
+    )
+    parser.add_argument(
+        "--cog-workers",
+        type=int,
+        default=None,
+        help="Parallel worker count for Phase 2 COG assembly & validation",
     )
     parser.add_argument(
         "--scenario",
         type=str,
         default="auto",
-        help="Scenario to build: 'auto' (prefers future/ssp126 if present, else historical), 'historical', or scenario folder name (e.g. 'ssp126')",
+        help="Scenario to build: 'auto' (prefers future/ssp126), 'historical', or scenario folder name",
     )
     parser.add_argument(
         "--historical-end-year",
@@ -1560,7 +1979,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--future-step",
         type=int,
         default=1,
-        help="Frame export cadence (in years) after historical-end-year (default: 1 = every year)",
+        help="Frame export cadence (in years) after historical-end-year (default: 1)",
     )
     parser.add_argument(
         "--no-clean",
@@ -1583,7 +2002,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--resample",
         choices=["bilinear", "near"],
         default="bilinear",
-        help="GDAL warp resampling algorithm (default: bilinear)",
+        help="Resampling algorithm (default: bilinear)",
     )
     parser.add_argument(
         "--simplify-tol",
@@ -1604,6 +2023,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         historical_end_year=args.historical_end_year,
         future_step=args.future_step,
         clean_output=not args.no_clean,
+        temp_dir=args.temp_dir,
+        workers=args.workers,
+        cog_workers=args.cog_workers,
     )
     return 0
 

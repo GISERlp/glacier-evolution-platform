@@ -23,7 +23,9 @@ __pycache__/
 *.py[cod]
 *.log
 
-# Raw Archives (keep source zips outside Git)
+# Raw Archives & Large Local Web Datasets (keep multi-GB data outside Git)
 *.zip
 *.tar.gz
 *.7z
+/data/
+.etl_tmp*/
